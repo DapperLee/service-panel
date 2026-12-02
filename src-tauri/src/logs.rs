@@ -9,6 +9,16 @@ use std::sync::{Arc, Mutex};
 /// 单个日志文件的大小上限（字节），超过则滚动到 .1/.2…
 const MAX_LOG_BYTES: u64 = 20 * 1024 * 1024;
 
+/// 单个服务日志目录的**总量**上限（字节）。超出后从最老的分片开始删。
+///
+/// 光有"单文件 20MB + 按天保留"是不够的：一个崩溃循环的服务（每 13 秒重启一次、
+/// 每次初始化写满 20MB）一天就能顶出 2.6GB，而按天保留会让它在磁盘上一直躺着。
+/// 真机上就这么把 C 盘写到 88% 的。所以再加一道总量闸。
+pub const MAX_DIR_BYTES: u64 = 500 * 1024 * 1024;
+
+/// 日志保留天数
+pub const KEEP_DAYS: i64 = 3;
+
 /// 广播给前端的日志事件负载
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,6 +118,9 @@ impl LogSink {
             self.written = 0;
         }
         // 打不开新分片就继续写当前文件：宁可不滚动，也不能丢日志
+        // 换分片后顺手把目录总量压回上限内（崩溃循环的服务光靠"按天清理"不够）
+        let keep = path_for(&self.dir, &self.day, self.shard);
+        enforce_dir_limit(&self.dir, MAX_DIR_BYTES, Some(&keep));
     }
 
     fn write_line(&mut self, ts: i64, stream: &str, text: &str) {
@@ -191,6 +204,69 @@ pub fn tail_text(dir: &Path, max_bytes: usize) -> String {
     String::from_utf8_lossy(&buf).to_string()
 }
 
+/// 超出上限时删最老的分片。`keep` 是当前正在写的那个，绝不能删。
+/// 返回删掉了多少字节。
+///
+/// 两条安全线：
+/// 1) `keep` 指向的文件跳过——那是刚切过去的当前分片；
+/// 2) 10 分钟内刚改过的文件跳过——周期清理这条路径不知道当前分片是谁，
+///    删掉正在写的文件会让日志写进黑洞（Windows 上还可能删了却仍在写）。
+pub fn enforce_dir_limit(dir: &Path, max_bytes: u64, keep: Option<&Path>) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut files: Vec<((String, u32), std::path::PathBuf, u64, Option<std::time::SystemTime>)> =
+        Vec::new();
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !name.contains(".log") {
+            continue;
+        }
+        let Some(key) = parse_log_name(name) else {
+            continue;
+        };
+        let Ok(md) = entry.metadata() else { continue };
+        let sz = md.len();
+        total += sz;
+        files.push((key, p, sz, md.modified().ok()));
+    }
+    if total <= max_bytes {
+        return 0;
+    }
+    // 最老的在前
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut freed = 0u64;
+    for (_, p, sz, mtime) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if let Some(k) = keep {
+            if &p == k {
+                continue;
+            }
+        }
+        if let Some(m) = mtime {
+            if now
+                .duration_since(m)
+                .map(|d| d.as_secs() < 600)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            total = total.saturating_sub(sz);
+            freed += sz;
+        }
+    }
+    freed
+}
+
 /// 删除 keep_days 之前修改过的日志文件（含 .log 与 .log.N），控制磁盘占用。
 /// 递归遍历：服务日志在 `logs/<id>/`，任务日志在 `logs/_tasks/<run_id>/`，都要覆盖。
 /// 删空后的运行目录一并移除，避免 `_tasks` 下堆积空壳。
@@ -239,6 +315,9 @@ fn cleanup_dir(dir: &Path, cutoff: std::time::SystemTime, is_root: bool) {
             }
         }
     }
+    // 目录里的日志总量也压回上限内：光按天清理不够——
+    // 崩溃循环的服务一天就能在一个目录里堆出几 GB。
+    enforce_dir_limit(dir, MAX_DIR_BYTES, None);
     let _ = is_root;
 }
 
@@ -428,9 +507,44 @@ impl LogQueue {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode, latest_log_file, strip_ansi, tail_text, LogEvent, LogQueue, LogSink};
+    use super::{
+        decode, enforce_dir_limit, latest_log_file, strip_ansi, tail_text, LogEvent, LogQueue,
+        LogSink,
+    };
     use crate::types::LogLine;
     use std::path::PathBuf;
+
+    /// 把文件的修改时间往前拨（测试要用：10 分钟内刚改过的文件受保护，不会被删）
+    fn set_old_mtime(path: &std::path::Path, t: std::time::SystemTime) {
+        // 必须以写方式打开：Windows 上只读句柄改不了时间戳（报拒绝访问）
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        let times = std::fs::FileTimes::new().set_modified(t);
+        f.set_times(times).unwrap();
+    }
+
+    /// 目录总量上限：超了就从最老的分片开始删，当前分片必须留着。
+    /// 这条是磁盘不被写爆的最后一道闸（崩溃循环一天能堆 2.6GB）。
+    #[test]
+    fn dir_limit_deletes_oldest_shards_and_keeps_current() {
+        let dir = std::env::temp_dir().join(format!("sp-cap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 三个 1MB 的分片，mtime 调老一点（否则"10 分钟内不删"的保护会拦下）
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for name in ["2026-12-01.log.1", "2026-12-01.log.2", "2026-12-01.log.3"] {
+            let f = dir.join(name);
+            std::fs::write(&f, vec![b'x'; 1024 * 1024]).unwrap();
+            set_old_mtime(&f, old);
+        }
+        let cur = dir.join("2026-12-01.log.4");
+        std::fs::write(&cur, vec![b'y'; 1024 * 1024]).unwrap();
+
+        // 上限 2MB：4MB 总量要删到 2MB 以内 → 删掉最老的两个
+        let freed = enforce_dir_limit(&dir, 2 * 1024 * 1024, Some(&cur));
+        assert!(freed >= 1024 * 1024, "应该至少删掉一个分片，实际 {freed}");
+        assert!(!dir.join("2026-12-01.log.1").exists(), "最老的分片该被删掉");
+        assert!(cur.exists(), "当前分片不能被删");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// 分片号必须按数字比：字典序下 "…log.134" 排在 "…log.99" 前面，
     /// 取"最后一个"会拿到 6 小时前的旧分片——崩溃归因因此完全读不到现场。

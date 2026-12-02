@@ -122,11 +122,19 @@ pub fn spawn_supervisor(state: Arc<AppState>) {
         takeover_and_autostart(&state);
 
         let mut sys = System::new_all();
+        let mut ticks: u32 = 0;
         loop {
             sys.refresh_processes();
             // 单轮 tick 若 panic，记录后继续，绝不让监督线程死掉导致服务失去监控
             let st = state.clone();
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tick(&st, &sys)));
+            // 周期清理过期日志（按天 + 目录总量上限）。每 30 分钟一次：
+            // 只在启动时清一次的话，跑一整天的崩溃循环能在磁盘上堆出几个 GB，
+            // 清理要等到下次开面板才生效——那时候磁盘早就满了。
+            ticks = ticks.wrapping_add(1);
+            if ticks % 900 == 0 {
+                crate::logs::cleanup_old_logs(&state.log_root, crate::logs::KEEP_DAYS);
+            }
             thread::sleep(Duration::from_secs(2));
         }
     });

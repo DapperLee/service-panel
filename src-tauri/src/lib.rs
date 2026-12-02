@@ -243,7 +243,7 @@ pub fn run() {
                     }
                 }
             }
-            logs::cleanup_old_logs(&state.log_root, 7);
+            logs::cleanup_old_logs(&state.log_root, logs::KEEP_DAYS);
 
             // 注入系统通知回调（任务失败时调用）
             {
