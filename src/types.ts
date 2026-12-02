@@ -48,6 +48,8 @@ export interface PortConflict {
   pid: number;
   processName: string;
   commandLine: string;
+  /** 面板能不能通过换端口绕开这个冲突（端口写在应用自己的配置里时=false） */
+  switchable: boolean;
 }
 
 export interface ServiceSpec {

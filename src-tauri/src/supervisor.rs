@@ -44,40 +44,73 @@ fn attribute_port_conflict(
     ran_for_ms: Option<i64>,
 ) -> Option<PortConflict> {
     let tail = crate::logs::tail_text(&state.log_dir(id), 8192);
-    let log_hit = crate::netdiag::looks_like_port_conflict(&tail);
+    let strong = crate::netdiag::looks_like_port_conflict(&tail);
+    let weak = crate::netdiag::looks_like_bind_failure(&tail);
     // 端口从哪来：优先用配置里的目标端口；配置里没写就从日志里把端口抠出来
-    let port = crate::netdiag::target_port(spec).or_else(|| port_from_log(&tail))?;
+    // （uvicorn 的绑定失败报错里就带着端口：('0.0.0.0', 3101)）
+    let (port, from_spec) = match crate::netdiag::target_port(spec) {
+        Some(p) => (p, true),
+        None => (port_from_log(&tail)?, false),
+    };
     let info = crate::netdiag::who_listens(port)?;
     // 占着端口的就是刚退出的这个进程（或它的残留）→ 不是冲突，是残留
     if info.pid == dead_pid {
         return None;
     }
-    let just_started = ran_for_ms.map(|ms| ms < 15_000).unwrap_or(true);
-    if !log_hit && !just_started {
+    // 强特征（明说端口被占）直接定性；弱特征（只是绑定失败）还要"端口确实被别人占着"
+    // 这个前提；两者都没有时，只有"刚起来就死 + 端口确实被占"才算数。
+    // 阈值给到 30 秒：量化后端这种要初始化数据库表的服务，跑到 bind 那步就要十几秒。
+    let just_started = ran_for_ms.map(|ms| ms < 30_000).unwrap_or(true);
+    if !strong && !weak && !just_started {
         return None;
     }
-    Some(info)
+    Some(PortConflict {
+        // 端口是从日志里学来的 → 它写在应用自己的配置里，面板换不了
+        switchable: from_spec && crate::manager::spec_can_switch_port(spec),
+        ..info
+    })
 }
 
-/// 从日志里抠出端口：`EADDRINUSE: address already in use 127.0.0.1:3000`
+/// 从日志里抠出端口。
+///
+/// uvicorn 绑定失败长这样：
+/// `error while attempting to bind on address ('0.0.0.0', 3101): [winerror 10048] ...`
+/// 端口在 `('0.0.0.0', 3101)` 里——跟在**逗号**后面，不是冒号后面，
+/// 只认 "host:port" 会漏掉它，端口就提取不出来。
 fn port_from_log(text: &str) -> Option<u16> {
     let low = text.to_ascii_lowercase();
     let idx = crate::netdiag::PORT_CONFLICT_MARKERS
         .iter()
-        .filter_map(|m| low.find(&m.to_ascii_lowercase()))
+        .filter_map(|m| low.find(m))
+        .chain(
+            crate::netdiag::BIND_FAILURE_MARKERS
+                .iter()
+                .filter_map(|m| low.find(m)),
+        )
         .min()?;
     let tail = &text[idx..];
-    for part in tail.split_whitespace().rev() {
-        let cand = part.trim_matches(|c: char| {
-            c == ',' || c == ';' || c == ')' || c == '"' || c == '\'' || c == ':'
-        });
-        if let Some((_, p)) = cand.rsplit_once(':') {
-            if let Ok(v) = p.parse::<u16>() {
-                if v > 0 {
-                    return Some(v);
+    let bytes = tail.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c == ':' || c == ',' {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            let start = j;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_digit() {
+                j += 1;
+            }
+            if j > start && j - start <= 5 {
+                if let Ok(p) = tail[start..j].parse::<u16>() {
+                    if p > 0 {
+                        return Some(p);
+                    }
                 }
             }
         }
+        i += 1;
     }
     None
 }
@@ -535,7 +568,10 @@ fn tick(state: &Arc<AppState>, sys: &System) {
                     );
                     rt.state = State::Stopped;
                     rt.last_error = Some(msg.clone());
-                    rt.port_conflict = Some(conflict);
+                    rt.port_conflict = Some(conflict.clone());
+                    // 记住端口：这类服务的端口常写在应用自己的配置文件里，
+                    // spec 推不出来。下次启动就能提前预检，而不是再起来撞一次。
+                    rt.port_hint = Some(conflict.port);
                     // 不排自动重启：换个端口 / 等释放 / 结束占用者，由用户点卡片上的按钮
                     rt.desired = Desired::Stopped;
                     rt.next_attempt_at = 0;
@@ -835,9 +871,24 @@ mod probe_schedule {
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::{build_children_map, is_shared_host, sample_tree, tick};
+    use super::{build_children_map, is_shared_host, port_from_log, sample_tree, tick};
     use std::sync::Arc;
     use sysinfo::System;
+
+    /// 端口藏在 `('0.0.0.0', 3101)` 的**逗号**后面，不是冒号后面。
+    /// 只认 "host:port" 会漏掉，端口就提不出来，冲突也就归因不出来。
+    #[test]
+    fn port_extracted_from_uvicorn_bind_error() {
+        let real = "ERROR:    [Errno 10048] error while attempting to bind on address \
+                    ('0.0.0.0', 3101): [winerror 10048] \
+                    通常每个套接字地址(协议/网络地址/端口)只允许使用一次。";
+        assert_eq!(port_from_log(real), Some(3101));
+        assert_eq!(
+            port_from_log("Error: listen EADDRINUSE: address already in use 127.0.0.1:3000"),
+            Some(3000)
+        );
+        assert_eq!(port_from_log("nothing to see here"), None);
+    }
 
     /// 端到端：系统服务探测回来的宿主 PID 真能采出内存占用。
     /// 这条链路以前只对面板自己 spawn 的进程生效，外部服务因此恒显示 0。

@@ -497,20 +497,10 @@ fn parse_log_content(content: &str) -> Vec<crate::types::LogLine> {
 
 /// 读取某日志目录下最新的 .log 文件并解析。
 fn read_log_dir(dir: &std::path::Path) -> Result<Vec<crate::types::LogLine>, String> {
-    let mut files: Vec<_> = std::fs::read_dir(dir)
-        .map_err(|e| format!("读日志目录失败: {e}"))?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|s| s.to_str())
-                .map(|n| n.contains(".log"))
-                .unwrap_or(false)
-        })
-        .collect();
-    files.sort();
-    let latest = files.last().ok_or("无日志文件".to_string())?;
-    let content = std::fs::read_to_string(latest).map_err(|e| e.to_string())?;
+    // 取**最新**那个分片：按日期+分片号排，不能靠字典序——
+    // "…log.134" 在字典序里排在 "…log.99" 前面，取 last() 会拿到旧分片。
+    let latest = crate::logs::latest_log_file(dir).ok_or("无日志文件".to_string())?;
+    let content = std::fs::read_to_string(&latest).map_err(|e| e.to_string())?;
     Ok(parse_log_content(&content))
 }
 

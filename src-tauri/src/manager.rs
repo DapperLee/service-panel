@@ -72,6 +72,13 @@ pub fn resolve_port_conflict(
             log_sys(state, id, &format!("[panel] 端口 {} 已释放", conflict.port));
         }
         PortConflictAction::SwitchPort => {
+            if !conflict.switchable {
+                return Err(
+                    "面板换不了这个端口：它写在应用自己的配置文件里，不在启动命令或端口环境变量中。\
+                     请改应用配置里的端口，或先结束占用者。"
+                        .to_string(),
+                );
+            }
             if !spec_can_switch_port(&spec) {
                 return Err(
                     "该命令把端口写死了（未使用 {port} 占位符），无法换端口启动；\
@@ -127,6 +134,8 @@ pub fn ensure_runtime(state: &Arc<AppState>, id: &str, spec: ServiceSpec, config
             }
             // 配置变了，之前「换端口启动」挑的那个端口多半不再合适：清掉，回到配置里的端口
             rt.port_override = None;
+            // 学到的端口提示也跟着作废（端口可能已经挪到别处）
+            rt.port_hint = None;
             rt.config_ok = config_ok;
             if config_ok {
                 if was_broken && stale_err {
@@ -273,20 +282,47 @@ fn detect_port_conflict(
     id: &str,
     spec: &ServiceSpec,
 ) -> Option<PortConflict> {
-    let port = crate::netdiag::target_port(spec)?;
+    // 候选端口有两个来源：
+    // 1) 配置里能推出来的（显式 port / 本机健康检查 / 命令行 --port）；
+    // 2) 上次崩溃时从日志里学到的（端口写在应用自己的配置文件里的服务）。
+    // 两个都试，谁先被占就报谁。
+    let mut ports: Vec<(u16, bool)> = Vec::new();
+    if let Some(p) = crate::netdiag::target_port(spec) {
+        ports.push((p, true));
+    }
+    let hint = state
+        .runtimes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+        .and_then(|r| r.port_hint);
+    if let Some(h) = hint {
+        if !ports.iter().any(|(p, _)| *p == h) {
+            // 从日志学来的端口：面板换不了（端口在应用自己的配置里）
+            ports.push((h, false));
+        }
+    }
     let own_pid = state
         .runtimes
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(id)
         .and_then(|r| r.observed_pid());
-    let info = crate::netdiag::who_listens(port)?;
-    if let Some(own) = own_pid {
-        if info.pid == own || crate::netdiag::is_descendant_of(own, info.pid) {
-            return None;
+    for (port, from_spec) in ports {
+        let Some(info) = crate::netdiag::who_listens(port) else {
+            continue;
+        };
+        if let Some(own) = own_pid {
+            if info.pid == own || crate::netdiag::is_descendant_of(own, info.pid) {
+                continue;
+            }
         }
+        return Some(PortConflict {
+            switchable: from_spec && spec_can_switch_port(spec),
+            ..info
+        });
     }
-    Some(info)
+    None
 }
 
 /// 启动前失败：记状态、记错误、记端口冲突，卡片上才能直接给出处置按钮。
@@ -301,7 +337,11 @@ fn fail_before_start(
         if let Some(rt) = rts.get_mut(id) {
             rt.state = State::Stopped;
             rt.last_error = Some(msg.clone());
-            rt.port_conflict = conflict;
+            rt.port_conflict = conflict.clone();
+            // 记住这个端口：下次启动就能提前预检，而不用再让它起来撞一次
+            if let Some(c) = conflict {
+                rt.port_hint = Some(c.port);
+            }
         }
     }
     log_sys(state, id, &format!("[panel] 启动失败: {msg}"));

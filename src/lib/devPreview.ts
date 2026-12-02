@@ -82,6 +82,7 @@ function ensure() {
         pid: 99999,
         processName: "node.exe",
         commandLine: "node D:\\code\\develop\\gx\\quant\\server.js",
+        switchable: false,
       },
     }),
   ];

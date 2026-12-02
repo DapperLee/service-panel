@@ -105,14 +105,16 @@ export default function ServiceCard({
             {svc.portConflict.commandLine ? ` · ${svc.portConflict.commandLine}` : ""}
           </div>
           <div className="pc-actions">
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                target(() => api.resolvePortConflict(svc.id, "switch_port"));
-              }}
-            >
-              换端口启动
-            </button>
+            {svc.portConflict.switchable ? (
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  target(() => api.resolvePortConflict(svc.id, "switch_port"));
+                }}
+              >
+                换端口启动
+              </button>
+            ) : null}
             <button
               onClick={(e) => {
                 e.stopPropagation();
@@ -141,6 +143,12 @@ export default function ServiceCard({
               结束占用者
             </button>
           </div>
+          {!svc.portConflict.switchable ? (
+            <div className="pc-note">
+              端口写在应用自己的配置里，面板换不了；要腾出端口得先结束占用者，
+              或去应用配置里改端口。
+            </div>
+          ) : null}
         </div>
       ) : null}
 

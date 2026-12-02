@@ -42,6 +42,11 @@ pub struct PortConflict {
     pub pid: u32,
     pub process_name: String,
     pub command_line: String,
+    /// 面板能不能通过换端口来绕开这个冲突。
+    /// false = 端口写在应用自己的配置文件里（spec 里推不出来），
+    /// 面板换不了——这时不该给用户一个"换端口启动"的按钮。
+    #[serde(default)]
+    pub switchable: bool,
 }
 
 /// 端口冲突的处置动作（前端点按钮触发）

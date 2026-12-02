@@ -97,6 +97,13 @@ pub struct Runtime {
     /// 一次性端口覆盖：用户在冲突卡片上点「换端口启动」时写入的端口。
     /// 下次启动用它（覆盖配置里的端口），直到用户改配置为止。
     pub port_override: Option<u16>,
+    /// 这个服务实际用的端口（从崩溃日志里学到的）。
+    ///
+    /// 有些服务把端口写在应用自己的配置文件里，spec 里推不出来（既没有显式 port，
+    /// 也没有本机健康检查目标，命令行里也没有 --port）。这时只能从启动失败时的
+    /// 报错里读——uvicorn 会写 "bind on address ('0.0.0.0', 3101)"。
+    /// 学到之后，下一次启动就能**提前**做端口预检，而不是等它起来撞墙。
+    pub port_hint: Option<u16>,
 }
 
 impl Runtime {
@@ -128,6 +135,7 @@ impl Runtime {
             last_crash: None,
             port_conflict: None,
             port_override: None,
+            port_hint: None,
         }
     }
 

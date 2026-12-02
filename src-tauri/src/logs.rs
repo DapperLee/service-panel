@@ -120,29 +120,59 @@ impl LogSink {
     }
 }
 
+/// 解析日志文件名 `{day}.log[.{shard}]` → (日期, 分片号)。
+///
+/// 必须按**数字**比分片号：字典序下 "…log.134" 排在 "…log.99" 前面，
+/// 取 `last()` 拿到的是 6 小时前的旧分片——崩溃归因因此读不到真正的现场。
+fn parse_log_name(name: &str) -> Option<(String, u32)> {
+    match name.rsplit_once('.') {
+        Some((head, tail))
+            if !tail.is_empty()
+                && tail.chars().all(|c| c.is_ascii_digit())
+                && head.ends_with(".log") =>
+        {
+            Some((
+                head.trim_end_matches(".log").to_string(),
+                tail.parse().ok()?,
+            ))
+        }
+        _ => Some((name.trim_end_matches(".log").to_string(), 0)),
+    }
+}
+
+/// 目录下**最新**的那个日志文件（按日期 + 分片号排，不靠字典序）
+pub fn latest_log_file(dir: &Path) -> Option<PathBuf> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<((String, u32), PathBuf)> = None;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !name.contains(".log") {
+            continue;
+        }
+        let Some(key) = parse_log_name(name) else { continue };
+        let better = match &best {
+            Some((k, _)) => key > *k,
+            None => true,
+        };
+        if better {
+            best = Some((key, p));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 /// 读最新日志文件的末尾若干字节（崩溃归因用）。
 ///
 /// 只看最后几行就够判断"是不是端口冲突"，没必要把整个日志读进内存——
 /// 日志可能有几十 MB，而崩溃检测每 2 秒就会跑一次。
 pub fn tail_text(dir: &Path, max_bytes: usize) -> String {
-    let Ok(rd) = std::fs::read_dir(dir) else {
+    let Some(last) = latest_log_file(dir) else {
         return String::new();
     };
-    let mut files: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|s| s.to_str())
-                .map(|n| n.contains(".log"))
-                .unwrap_or(false)
-        })
-        .collect();
-    files.sort();
-    let Some(last) = files.last() else {
-        return String::new();
-    };
-    let Ok(mut f) = std::fs::File::open(last) else {
+    let Ok(mut f) = std::fs::File::open(&last) else {
         return String::new();
     };
     let Ok(len) = f.metadata().map(|m| m.len()) else {
@@ -398,9 +428,45 @@ impl LogQueue {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode, strip_ansi, LogEvent, LogQueue, LogSink};
+    use super::{decode, latest_log_file, strip_ansi, tail_text, LogEvent, LogQueue, LogSink};
     use crate::types::LogLine;
     use std::path::PathBuf;
+
+    /// 分片号必须按数字比：字典序下 "…log.134" 排在 "…log.99" 前面，
+    /// 取"最后一个"会拿到 6 小时前的旧分片——崩溃归因因此完全读不到现场。
+    #[test]
+    fn latest_log_file_compares_shard_numbers_numerically() {
+        let dir = std::env::temp_dir().join(format!("sp-latest-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["2026-12-02.log", "2026-12-02.log.9", "2026-12-02.log.99", "2026-12-02.log.134"]
+        {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let latest = latest_log_file(&dir).unwrap();
+        assert_eq!(
+            latest.file_name().unwrap().to_str().unwrap(),
+            "2026-12-02.log.134",
+            "最新分片选错了（字典序把 .134 排在 .99 前面）"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 崩溃归因要读的是**最后几行**，不是别的分片
+    #[test]
+    fn tail_text_reads_the_end_of_the_latest_shard() {
+        let dir = std::env::temp_dir().join(format!("sp-tail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("2026-12-02.log.134"), b"old content").unwrap();
+        let mut body = vec![b'x'; 4096];
+        body.extend_from_slice(b"ADDRESS ALREADY IN USE 127.0.0.1:3101");
+        std::fs::write(dir.join("2026-12-02.log.135"), &body).unwrap();
+        let text = tail_text(&dir, 8192);
+        assert!(
+            text.contains("ADDRESS ALREADY IN USE"),
+            "读到的不是最新分片的尾部: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn strip_ansi_removes_color_codes_but_keeps_text() {

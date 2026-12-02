@@ -303,6 +303,8 @@ pub fn who_listens(port: u16) -> Option<PortConflict> {
         command_line: p
             .map(|p| p.cmd().iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" "))
             .unwrap_or_default(),
+        // 这里只知道"谁占着"，不知道"能不能换"——由调用方按 spec 判断后覆盖
+        switchable: false,
     })
 }
 
@@ -362,24 +364,55 @@ pub fn wait_port_free(port: u16, timeout_ms: u64) -> bool {
     }
 }
 
-/// 端口被占时的常见报错文本特征。用来把"进程起不来"翻译成"端口冲突"。
+/// 端口被占的**强特征**：出现即判定为端口冲突。
+///
+/// 全部转成小写比较——英文报错的大小写随框架而变（"Address already in use"
+/// 与 "address already in use" 都见过），中文 Windows 那条更是完全另一套措辞：
+/// 「通常每个套接字地址(协议/网络地址/端口)只允许使用一次。」
 pub const PORT_CONFLICT_MARKERS: &[&str] = &[
-    "EADDRINUSE",
+    "eaddrinuse",
     "address already in use",
-    "Address already in use",
     "port is already in use",
-    "Port already in use",
+    "port already in use",
     "only one usage of each socket address",
-    "bind: address already in use",
+    "winerror 10048",
+    "errno 10048",
+    "errno 98",
+    "errno 48",
+    "address already bound",
+    "bindexception",
+    "cannot assign requested address",
+    // 中文 Windows：通常每个套接字地址(协议/网络地址/端口)只允许使用一次。
+    "只允许使用一次",
     "地址已在使用",
     "端口已被占用",
-    "address already bound",
-    "BindException",
+    "端口已占用",
+    "无法绑定",
 ];
 
-/// 日志文本里有没有端口冲突的特征串
+/// **弱特征**：只是"绑定失败"，不一定是端口被占。
+///
+/// uvicorn 绑定失败统一打这句 "error while attempting to bind on address"，
+/// 但权限不足（绑 80 端口没管理员）也是同一句——所以只能当辅助信号，
+/// 必须再确认"这个端口确实被别人占着"才能算端口冲突。
+pub const BIND_FAILURE_MARKERS: &[&str] = &[
+    "error while attempting to bind on address",
+    "failed to bind to address",
+    "bind: address",
+    "error while listening on",
+    "could not bind to",
+];
+
+/// 日志文本里有没有端口冲突的强特征（大小写不敏感）
 pub fn looks_like_port_conflict(text: &str) -> bool {
-    PORT_CONFLICT_MARKERS.iter().any(|m| text.contains(m))
+    let low = text.to_ascii_lowercase();
+    PORT_CONFLICT_MARKERS.iter().any(|m| low.contains(m))
+}
+
+/// 日志文本里有没有"绑定失败"的弱特征（大小写不敏感）
+pub fn looks_like_bind_failure(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    BIND_FAILURE_MARKERS.iter().any(|m| low.contains(m))
 }
 
 /// 进程名（一次性快照，只用于按需调用，别放进 2 秒 tick）
@@ -537,8 +570,8 @@ pub fn audit(state: &Arc<AppState>) -> Vec<PortAudit> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ipv4_from_raw, listeners, looks_like_port_conflict, port_from_raw, port_of,
-        port_of_command, target_port,
+        ipv4_from_raw, listeners, looks_like_bind_failure, looks_like_port_conflict,
+        port_from_raw, port_of, port_of_command, target_port,
     };
     use crate::types::ServiceSpec;
     use std::net::Ipv4Addr;
@@ -643,5 +676,29 @@ mod tests {
             "java.net.BindException: Address already in use: bind"
         ));
         assert!(!looks_like_port_conflict("panic: runtime error: index out of range"));
+    }
+
+    /// 中文 Windows 上的真实报错长这样——之前只认英文，
+    /// 导致中文系统上的端口冲突永远归因不出来（真机踩过）。
+    #[test]
+    fn chinese_windows_bind_error_is_recognized() {
+        let real = "ERROR:    [Errno 10048] error while attempting to bind on address \
+                    ('0.0.0.0', 3101): [winerror 10048] \
+                    通常每个套接字地址(协议/网络地址/端口)只允许使用一次。";
+        assert!(
+            looks_like_port_conflict(real),
+            "中文 Windows 的端口占用报错没被认出来"
+        );
+        // 大小写不敏感：不同框架/语言的大小写不一样
+        assert!(looks_like_port_conflict("ADDRESS ALREADY IN USE"));
+        assert!(looks_like_port_conflict("only one usage of each socket address"));
+    }
+
+    /// "绑定失败"只是弱信号：权限不足也是同一句，不能直接当成端口冲突
+    #[test]
+    fn bind_failure_is_weak_signal_only() {
+        let bind_fail = "ERROR: error while attempting to bind on address ('0.0.0.0', 80)";
+        assert!(looks_like_bind_failure(bind_fail));
+        assert!(!looks_like_port_conflict(bind_fail));
     }
 }

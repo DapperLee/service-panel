@@ -251,6 +251,11 @@ textarea:focus {
   font-size: 12px;
   padding: 3px 8px;
 }
+.port-conflict .pc-note {
+  margin-top: 6px;
+  color: var(--text-dim);
+  line-height: 1.5;
+}
 
 /* 日志侧栏 */
 .logs {
