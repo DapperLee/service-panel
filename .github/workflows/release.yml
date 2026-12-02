@@ -66,7 +66,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bundle-${{ matrix.platform }}
-          path: src-tauri/target/release/bundle
+          path: |
+            src-tauri/target/release/bundle
+            !src-tauri/target/release/bundle/darwin/*.app
           if-no-files-found: error
 
   # ———— 第二步：单独一个 job 统一发布 ————
@@ -89,9 +91,15 @@ jobs:
       - name: Create release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 这个 job 没有 checkout，gh 不知道往哪个仓库发——必须显式告诉它
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          mapfile -t files < <(find bundles -type f ! -name "*.sig")
+          # 只取安装包。macOS 的 bundle 目录里除了 .dmg 还有一整个 .app 目录树，
+          # 全传上去会变成几十个垃圾附件。
+          mapfile -t files < <(find bundles -type f \
+            \( -name "*.msi" -o -name "*.exe" -o -name "*.dmg" -o -name "*.app.tar.gz" \
+               -o -name "*.deb" -o -name "*.AppImage" -o -name "*.rpm" \))
           if [ ${#files[@]} -eq 0 ]; then
             echo "::error::没有构建出任何安装包"
             exit 1
