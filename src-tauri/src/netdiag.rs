@@ -128,15 +128,209 @@ mod ffi {
     }
 }
 
-#[cfg(not(windows))]
-pub fn listeners() -> Vec<Listener> {
-    // 本项目按 Windows 单平台设计；其它平台编译通过即可，探测返回空。
-    Vec::new()
+#[cfg(unix)]
+fn listeners_unix() -> Vec<Listener> {
+    #[cfg(target_os = "macos")]
+    {
+        // macOS 自带 lsof，用它的机器可读输出（-F）比解析 netstat 稳得多
+        run_capture("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcLn"])
+            .map(|out| parse_lsof_listens(&out))
+            .unwrap_or_default()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Linux 首选 ss（iproute2，几乎必装）；拿不到再退回 /proc/net/tcp
+        if let Some(out) = run_capture("ss", &["-tlnpH"]) {
+            let v = parse_ss_listens(&out);
+            if !v.is_empty() {
+                return v;
+            }
+        }
+        listeners_via_proc()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Vec::new()
+    }
+}
+
+/// unix：跑一条命令拿 stdout（探测端口占用用；命令不存在或失败都返回 None）
+#[cfg(unix)]
+fn run_capture(cmd: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(cmd).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// 拆 "host:port"：`*:3101` / `127.0.0.1:8080` / `[::1]:9000`
+///
+/// unix 才用得上，但保留跨平台编译：解析器是纯函数，
+/// 在 Windows 上也能直接跑单测，不必开一台 mac/linux 才能验。
+#[cfg(any(unix, test))]
+fn split_host_port(s: &str) -> Option<(String, u16)> {
+    let (host, port) = s.rsplit_once(':')?;
+    let port: u16 = port.trim().parse().ok()?;
+    let host = host.trim_matches(|c| c == '[' || c == ']');
+    let host = if host == "*" {
+        "0.0.0.0".to_string()
+    } else {
+        host.to_string()
+    };
+    Some((host, port))
+}
+
+/// 解析 `lsof -F pcLn` 的输出：
+/// ```text
+/// p1234
+/// cPython
+/// n*:3101
+/// ```
+#[cfg(any(target_os = "macos", test))]
+fn parse_lsof_listens(out: &str) -> Vec<Listener> {
+    let mut res = Vec::new();
+    let mut pid: Option<u32> = None;
+    for line in out.lines() {
+        let mut it = line.chars();
+        match it.next() {
+            Some('p') => pid = it.as_str().trim().parse::<u32>().ok(),
+            Some('n') => {
+                let Some((addr, port)) = split_host_port(it.as_str().trim()) else {
+                    continue;
+                };
+                let Some(pid) = pid else { continue };
+                res.push(Listener { addr, port, pid });
+            }
+            _ => {}
+        }
+    }
+    res
+}
+
+/// 解析 `ss -tlnpH` 的输出：
+/// ```text
+/// LISTEN 0 4096 0.0.0.0:3101 0.0.0.0:* users:(("python",pid=1234,fd=3))
+/// ```
+#[cfg(any(target_os = "linux", test))]
+fn parse_ss_listens(out: &str) -> Vec<Listener> {
+    let mut res = Vec::new();
+    for line in out.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 || !cols[0].eq_ignore_ascii_case("LISTEN") {
+            continue;
+        }
+        let Some((addr, port)) = split_host_port(cols[3]) else {
+            continue;
+        };
+        // 没有属主信息的行（不是 ss 的权限问题就是别的格式）对"谁占着"没意义
+        let pid = line
+            .split("pid=")
+            .nth(1)
+            .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|s| s.parse::<u32>().ok());
+        let Some(pid) = pid else { continue };
+        res.push(Listener { addr, port, pid });
+    }
+    res
+}
+
+/// Linux 兜底：直接读内核的 /proc/net/tcp（+tcp6），再用 inode 反查 PID。
+/// ss 装不上时（极简容器）还能用，数据源与 Windows 的 GetExtendedTcpTable 同源。
+#[cfg(target_os = "linux")]
+fn listeners_via_proc() -> Vec<Listener> {
+    let mut rows: Vec<(String, u16, u64)> = Vec::new();
+    for f in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(text) = std::fs::read_to_string(f) else {
+            continue;
+        };
+        for line in text.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            // 列：sl local rem st tx:rx tr:when retrnsmt uid timeout inode ...
+            if cols.len() < 10 || cols[3] != "0A" {
+                continue; // 0A = TCP_LISTEN
+            }
+            let Some((ip_hex, port_hex)) = cols[1].split_once(':') else {
+                continue;
+            };
+            let Ok(port) = u16::from_str_radix(port_hex, 16) else {
+                continue;
+            };
+            let Ok(inode) = cols[9].parse::<u64>() else {
+                continue;
+            };
+            let addr = if ip_hex.len() == 8 {
+                // IPv4 在 /proc 里是**小端**十六进制：0100007F -> 127.0.0.1
+                let mut b = [0u8; 4];
+                for (i, slot) in b.iter_mut().enumerate() {
+                    *slot = u8::from_str_radix(&ip_hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+                }
+                b.reverse();
+                std::net::Ipv4Addr::from(b).to_string()
+            } else {
+                ip_hex.to_string()
+            };
+            rows.push((addr, port, inode));
+        }
+    }
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let map = inode_to_pid();
+    rows.into_iter()
+        .filter_map(|(addr, port, inode)| {
+            map.get(&inode)
+                .map(|pid| Listener {
+                    addr,
+                    port,
+                    pid: *pid,
+                })
+        })
+        .collect()
+}
+
+/// socket inode → 持有它的进程号
+#[cfg(target_os = "linux")]
+fn inode_to_pid() -> HashMap<u64, u32> {
+    let mut map: HashMap<u64, u32> = HashMap::new();
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return map;
+    };
+    for entry in rd.flatten() {
+        let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let Ok(target) = std::fs::read_link(fd.path()) else {
+                continue;
+            };
+            let s = target.to_string_lossy();
+            if let Some(rest) = s.strip_prefix("socket:[") {
+                if let Some(inode) = rest.strip_suffix(']') {
+                    if let Ok(n) = inode.parse::<u64>() {
+                        map.entry(n).or_insert(pid);
+                    }
+                }
+            }
+        }
+    }
+    map
 }
 
 #[cfg(windows)]
 pub fn listeners() -> Vec<Listener> {
     ffi::listeners()
+}
+
+#[cfg(unix)]
+pub fn listeners() -> Vec<Listener> {
+    listeners_unix()
 }
 
 /// 哪个 PID 在监听该端口。通配监听（0.0.0.0 / ::）也算。
@@ -343,11 +537,37 @@ pub fn kill_listener(port: u16) -> Result<PortConflict, String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", &info.pid.to_string()])
-            .status();
+        kill_process_tree(info.pid);
     }
     Ok(info)
+}
+
+/// unix：结束一个进程及其派生的子进程。
+///
+/// unix 没有 Windows Job Object 那种"句柄关闭即回收整棵树"的机制，
+/// 只杀父进程的话，它 fork 出来的子进程（比如真正在监听端口的那个）
+/// 会活下来继续占着端口——等于没杀。
+/// 顺序也有讲究：先收孩子，父进程一死孩子就被 reparent，之后再按 pid 找不到了。
+#[cfg(not(windows))]
+fn kill_process_tree(pid: u32) {
+    let pid_s = pid.to_string();
+    let _ = std::process::Command::new("pkill")
+        .args(["-TERM", "-P", &pid_s])
+        .status();
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &pid_s])
+        .status();
+    // 给它 2 秒优雅退出；不成就硬杀
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if !process_alive(pid) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &pid_s])
+        .status();
 }
 
 /// 等端口被释放。返回 true = 已释放，false = 超时仍在监听。
@@ -571,7 +791,8 @@ pub fn audit(state: &Arc<AppState>) -> Vec<PortAudit> {
 mod tests {
     use super::{
         ipv4_from_raw, listeners, looks_like_bind_failure, looks_like_port_conflict,
-        port_from_raw, port_of, port_of_command, target_port,
+        parse_lsof_listens, parse_ss_listens, port_from_raw, port_of, port_of_command,
+        split_host_port, target_port,
     };
     use crate::types::ServiceSpec;
     use std::net::Ipv4Addr;
@@ -700,5 +921,45 @@ mod tests {
         let bind_fail = "ERROR: error while attempting to bind on address ('0.0.0.0', 80)";
         assert!(looks_like_bind_failure(bind_fail));
         assert!(!looks_like_port_conflict(bind_fail));
+    }
+
+    /// macOS 用 lsof 的机器可读输出解析监听表
+    #[test]
+    fn lsof_output_is_parsed() {
+        let out = "p1234\ncPython\nn*:3101\np5678\ncnode\nn127.0.0.1:8080\n";
+        let ls = parse_lsof_listens(out);
+        assert_eq!(ls.len(), 2);
+        assert_eq!(ls[0].port, 3101);
+        assert_eq!(ls[0].pid, 1234);
+        assert_eq!(ls[0].addr, "0.0.0.0");
+        assert_eq!(ls[1].port, 8080);
+        assert_eq!(ls[1].pid, 5678);
+        assert_eq!(ls[1].addr, "127.0.0.1");
+    }
+
+    /// Linux 用 ss 的输出解析监听表
+    #[test]
+    fn ss_output_is_parsed() {
+        let out = "LISTEN 0      4096   0.0.0.0:3101       0.0.0.0:*    users:((\"python\",pid=1234,fd=3))\n\
+                   LISTEN 0      128    127.0.0.1:8080    0.0.0.0:*    users:((\"node\",pid=5678,fd=20))\n\
+                   LISTEN 0      4096   [::]:9000          [::]:*       users:((\"java\",pid=99,fd=7))\n";
+        let ls = parse_ss_listens(out);
+        assert_eq!(ls.len(), 3);
+        assert_eq!((ls[0].port, ls[0].pid), (3101, 1234));
+        assert_eq!((ls[1].port, ls[1].pid), (8080, 5678));
+        assert_eq!((ls[2].port, ls[2].pid), (9000, 99));
+    }
+
+    /// 端口后缀解析：通配、IPv4、IPv6 字面量
+    #[test]
+    fn host_port_is_split() {
+        assert_eq!(split_host_port("*:3101"), Some(("0.0.0.0".into(), 3101)));
+        assert_eq!(
+            split_host_port("127.0.0.1:8080"),
+            Some(("127.0.0.1".into(), 8080))
+        );
+        assert_eq!(split_host_port("[::1]:9000"), Some(("::1".into(), 9000)));
+        assert_eq!(split_host_port("nope"), None);
+        assert_eq!(split_host_port("host:99999"), None);
     }
 }
