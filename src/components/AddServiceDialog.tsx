@@ -35,6 +35,38 @@ function formatEnv(env: Record<string, string>): string {
     .join("\n");
 }
 
+/** 从命令/参数里认出写死的端口（--port 3000 / -p 3000 / --server.port=3000）。
+ *  与 Rust 端 netdiag::port_of_command 同一套规则：这里认出来是为了在表单里
+ *  提醒用户"自动换端口对这条命令无效"，省得配了却不起作用还找不到原因。 */
+function detectHardcodedPort(command: string, argsText: string): number | null {
+  const tokens = [
+    ...command.split(/\s+/).filter(Boolean),
+    ...argsText.split(/\s+/).filter(Boolean),
+  ];
+  const fromToken = (tok: string): number | null => {
+    const eq = tok.indexOf("=");
+    if (eq <= 0) return null;
+    const key = tok
+      .slice(0, eq)
+      .replace(/^-+/, "")
+      .replace(/^D/, "");
+    const last = key.split(".").pop() ?? "";
+    if (last.toLowerCase() !== "port") return null;
+    const v = Number(tok.slice(eq + 1).trim());
+    return Number.isFinite(v) && v > 0 ? v : null;
+  };
+  for (let i = 0; i < tokens.length; i++) {
+    const hit = fromToken(tokens[i]);
+    if (hit) return hit;
+    const bare = tokens[i].replace(/^-+/, "");
+    if (bare.toLowerCase() === "port" || bare.toLowerCase() === "p") {
+      const v = Number(tokens[i + 1]);
+      if (Number.isFinite(v) && v > 0) return v;
+    }
+  }
+  return null;
+}
+
 export default function AddServiceDialog({
   editing,
   groups,
@@ -52,6 +84,8 @@ export default function AddServiceDialog({
   const [newGroupName, setNewGroupName] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // 命令里写死的端口：自动换端口对它无效，需要当场提醒
+  const hardcodedPort = detectHardcodedPort(spec.command, argsText);
 
   useEffect(() => {
     if (editing) {
@@ -288,6 +322,55 @@ export default function AddServiceDialog({
                 </div>
               </div>
             )}
+            {spec.autoPort && hardcodedPort ? (
+              <div className="hint-warn">
+                命令里把端口写死成了 <code>{hardcodedPort}</code>，自动换端口对它无效
+                （面板换了端口，服务仍会绑 {hardcodedPort}）。请把命令里的端口改成{" "}
+                <code>{"{port}"}</code>，或让服务读 <code>{spec.portEnvKey || "PORT"}</code> 环境变量。
+              </div>
+            ) : null}
+
+            <div className="row">
+              <div className="field">
+                <label>监听端口（0 = 自动推断）</label>
+                <input
+                  type="number"
+                  value={spec.port || ""}
+                  onChange={(e) => patch({ port: Number(e.target.value) || 0 })}
+                  placeholder="8000"
+                />
+                <div style={{ color: "var(--text-dim)", fontSize: 12, marginTop: 4 }}>
+                  填了就能在启动前发现"端口被别人占着"，不用等进程起来撞墙
+                </div>
+              </div>
+              <div className="field">
+                <label>端口被占时</label>
+                <select
+                  value={spec.portConflict}
+                  onChange={(e) =>
+                    patch({
+                      portConflict: e.target.value as ServiceSpec["portConflict"],
+                    })
+                  }
+                >
+                  <option value="fail">报错并停下（默认）</option>
+                  <option value="switch_port">自动换空闲端口启动</option>
+                  <option value="wait">等端口释放后启动</option>
+                </select>
+              </div>
+            </div>
+            {spec.portConflict === "wait" ? (
+              <div className="field">
+                <label>等待端口释放的最长秒数</label>
+                <input
+                  type="number"
+                  value={spec.portWaitSecs}
+                  onChange={(e) =>
+                    patch({ portWaitSecs: Number(e.target.value) || 30 })
+                  }
+                />
+              </div>
+            ) : null}
           </>
         )}
 

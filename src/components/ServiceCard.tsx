@@ -95,6 +95,55 @@ export default function ServiceCard({
         </div>
       )}
 
+      {svc.portConflict ? (
+        <div className="port-conflict">
+          <div className="pc-head">
+            ⚠ 端口 {svc.portConflict.port} 被占用
+          </div>
+          <div className="pc-who">
+            PID {svc.portConflict.pid} · {svc.portConflict.processName}
+            {svc.portConflict.commandLine ? ` · ${svc.portConflict.commandLine}` : ""}
+          </div>
+          <div className="pc-actions">
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                target(() => api.resolvePortConflict(svc.id, "switch_port"));
+              }}
+            >
+              换端口启动
+            </button>
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                target(() => api.resolvePortConflict(svc.id, "wait_release"));
+              }}
+            >
+              等端口释放
+            </button>
+            <button
+              className="danger"
+              onClick={(e) => {
+                e.stopPropagation();
+                // 结束占用者可能干掉别人的服务，必须让用户看清是谁再点头
+                if (
+                  confirm(
+                    `结束占用端口 ${svc.portConflict!.port} 的进程？\n\n` +
+                      `PID ${svc.portConflict!.pid} · ${svc.portConflict!.processName}\n` +
+                      `${svc.portConflict!.commandLine}\n\n` +
+                      `该进程会被强制结束（连同它派生的子进程）。`,
+                  )
+                ) {
+                  target(() => api.resolvePortConflict(svc.id, "kill_listener"));
+                }
+              }}
+            >
+              结束占用者
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {svc.lastError && <div className="err">{svc.lastError}</div>}
 
       <div className="actions">

@@ -9,6 +9,7 @@ import type {
   LogEvent,
   LogLine,
   PortAudit,
+  PortConflictAction,
   ServiceInput,
   ServiceView,
   StateChange,
@@ -54,6 +55,9 @@ const realApi = {
     invoke<ImportOutcome>("import_config", { path, replace }),
   // —— 端口体检 ——
   portAudit: () => invoke<PortAudit[]>("port_audit"),
+  // —— 端口冲突处置 ——
+  resolvePortConflict: (id: string, action: PortConflictAction) =>
+    invoke<void>("resolve_port_conflict", { id, action }),
   // —— 任务 ——
   listTasks: () => invoke<TaskView[]>("list_tasks"),
   addTask: (input: TaskInput) => invoke<string>("add_task", { input }),

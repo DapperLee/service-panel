@@ -13,6 +13,49 @@ pub enum DriverKind {
     Docker,
 }
 
+/// 端口被占用时的处置策略。
+///
+/// 端口冲突是**确定性失败**：不换端口就再启一次，还是同样的结果。
+/// 所以这里把"怎么办"交给用户，而不是让监督线程无脑重试。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortConflictPolicy {
+    /// 默认：直接报错，不启动。卡片上给出三种处置按钮，由用户点。
+    Fail,
+    /// 自动换到下一个空闲端口启动（要求命令里用了 {port} 占位符或读端口环境变量）
+    SwitchPort,
+    /// 等端口释放（最多 port_wait_secs 秒）后自动启动
+    Wait,
+}
+
+impl Default for PortConflictPolicy {
+    fn default() -> Self {
+        Self::Fail
+    }
+}
+
+/// 端口占用详情：谁占着这个端口
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortConflict {
+    pub port: u16,
+    pub pid: u32,
+    pub process_name: String,
+    pub command_line: String,
+}
+
+/// 端口冲突的处置动作（前端点按钮触发）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortConflictAction {
+    /// 换到下一个空闲端口启动
+    SwitchPort,
+    /// 等端口释放后启动
+    WaitRelease,
+    /// 结束占用端口的进程后启动（危险操作，前端需二次确认）
+    KillListener,
+}
+
 /// 健康检查类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -148,6 +191,17 @@ pub struct ServiceSpec {
     /// 把选定的端口注入到该环境变量（很多服务读 PORT）；留空则不注入 env
     #[serde(default = "default_port_env_key")]
     pub port_env_key: String,
+    /// 显式声明本服务监听的端口（0 = 不声明）。
+    /// 用于启动前的端口预检：面板据此在 spawn 之前就发现"端口被别人占着"，
+    /// 而不是让进程起来撞墙再退出。0 时会退而从健康检查/命令行里推断。
+    #[serde(default)]
+    pub port: u16,
+    /// 端口被占用时的处置策略
+    #[serde(default)]
+    pub port_conflict: PortConflictPolicy,
+    /// Wait 策略下等待端口释放的最长秒数
+    #[serde(default = "default_port_wait_secs")]
+    pub port_wait_secs: u64,
     // —— 通用 ——
     #[serde(default)]
     pub healthcheck: HealthCheck,
@@ -168,6 +222,10 @@ fn default_port_env_key() -> String {
     "PORT".to_string()
 }
 
+fn default_port_wait_secs() -> u64 {
+    30
+}
+
 impl Default for ServiceSpec {
     fn default() -> Self {
         Self {
@@ -184,6 +242,9 @@ impl Default for ServiceSpec {
             auto_port: false,
             default_port: 0,
             port_env_key: default_port_env_key(),
+            port: 0,
+            port_conflict: PortConflictPolicy::default(),
+            port_wait_secs: default_port_wait_secs(),
             healthcheck: HealthCheck::default(),
             restart_policy: RestartPolicy::default(),
             after: Vec::new(),
@@ -254,6 +315,9 @@ pub struct ServiceView {
     /// 最近一次崩溃痕迹（重启回 Running 后仍显示，手动启动才清）
     #[serde(default)]
     pub last_crash: Option<CrashInfo>,
+    /// 当前端口冲突详情（端口被占时非空），前端据此显示"换端口/等释放/结束占用者"按钮
+    #[serde(default)]
+    pub port_conflict: Option<PortConflict>,
 }
 
 fn default_true() -> bool {

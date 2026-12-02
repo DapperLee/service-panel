@@ -214,6 +214,7 @@ fn row_to_view(
         chosen_port: None,
         crash_count: 0,
         last_crash: None,
+        port_conflict: None,
     }
 }
 

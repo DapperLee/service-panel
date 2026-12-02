@@ -2,7 +2,7 @@ use crate::drivers::ExtStatus;
 use crate::health;
 use crate::manager;
 use crate::state::{AppState, StateEvent};
-use crate::types::{Desired, DriverKind, HealthCheck, RestartMode, State};
+use crate::types::{Desired, DriverKind, HealthCheck, PortConflict, RestartMode, ServiceSpec, State};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread;
@@ -15,6 +15,72 @@ fn now_ms() -> i64 {
 
 /// 单批并发探测数上限（外部状态探测与健康探测各自独立分块）
 const PROBE_CONCURRENCY: usize = 8;
+
+/// 待归因的崩溃：先在锁外查清"是不是端口冲突"，再决定是崩溃重试还是直接停下。
+struct PendingCrash {
+    id: String,
+    code: i32,
+    prev: State,
+    /// 退出的那个进程的 pid（用来排除"它自己还占着端口"的情况）
+    dead_pid: u32,
+    /// 这个进程已经跑了多久（毫秒）；None = 未知
+    ran_for_ms: Option<i64>,
+    spec: ServiceSpec,
+}
+
+/// 崩溃归因：这次退出是不是"端口被占"导致的？
+///
+/// 端口冲突是**确定性失败**：不换端口再启一次，还是同样的结果。
+/// 把它塞进重试循环只会攒出一串"崩溃 N 次"——既吵，又把真正的原因（端口被占）
+/// 埋在噪音底下。判据两条：
+/// 1) 进程自己喊了端口占用（EADDRINUSE / address already in use）——最准；
+/// 2) 或者"刚起来就死"且目标端口确实被别人占着——端口写在命令里、
+///    进程又不一定输出错误时的兜底。
+fn attribute_port_conflict(
+    state: &Arc<AppState>,
+    id: &str,
+    spec: &ServiceSpec,
+    dead_pid: u32,
+    ran_for_ms: Option<i64>,
+) -> Option<PortConflict> {
+    let tail = crate::logs::tail_text(&state.log_dir(id), 8192);
+    let log_hit = crate::netdiag::looks_like_port_conflict(&tail);
+    // 端口从哪来：优先用配置里的目标端口；配置里没写就从日志里把端口抠出来
+    let port = crate::netdiag::target_port(spec).or_else(|| port_from_log(&tail))?;
+    let info = crate::netdiag::who_listens(port)?;
+    // 占着端口的就是刚退出的这个进程（或它的残留）→ 不是冲突，是残留
+    if info.pid == dead_pid {
+        return None;
+    }
+    let just_started = ran_for_ms.map(|ms| ms < 15_000).unwrap_or(true);
+    if !log_hit && !just_started {
+        return None;
+    }
+    Some(info)
+}
+
+/// 从日志里抠出端口：`EADDRINUSE: address already in use 127.0.0.1:3000`
+fn port_from_log(text: &str) -> Option<u16> {
+    let low = text.to_ascii_lowercase();
+    let idx = crate::netdiag::PORT_CONFLICT_MARKERS
+        .iter()
+        .filter_map(|m| low.find(&m.to_ascii_lowercase()))
+        .min()?;
+    let tail = &text[idx..];
+    for part in tail.split_whitespace().rev() {
+        let cand = part.trim_matches(|c: char| {
+            c == ',' || c == ';' || c == ')' || c == '"' || c == '\'' || c == ':'
+        });
+        if let Some((_, p)) = cand.rsplit_once(':') {
+            if let Ok(v) = p.parse::<u16>() {
+                if v > 0 {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
 
 /// 启动后台监督线程
 pub fn spawn_supervisor(state: Arc<AppState>) {
@@ -152,6 +218,8 @@ fn tick(state: &Arc<AppState>, sys: &System) {
     let mut to_restart: Vec<String> = Vec::new();
     let mut to_detach: Vec<String> = Vec::new();
     let mut events: Vec<StateEvent> = Vec::new();
+    // 待归因的崩溃：锁内只登记，锁外查端口/日志，Phase C 再落状态
+    let mut pending_crashes: Vec<PendingCrash> = Vec::new();
 
     // 需要在锁外做的阻塞探测任务
     let mut external_jobs: Vec<(String, DriverKind, String)> = Vec::new();
@@ -214,6 +282,17 @@ fn tick(state: &Arc<AppState>, sys: &System) {
                 }
                 if let Some(code) = exited {
                     let prev = rt.state;
+                    let dead_pid = rt
+                        .live
+                        .as_ref()
+                        .map(|l| l.pid)
+                        .or_else(|| rt.adopted.as_ref().map(|a| a.pid))
+                        .unwrap_or(0);
+                    let ran_for_ms = if rt.running_since > 0 {
+                        Some(now - rt.running_since)
+                    } else {
+                        None
+                    };
                     #[cfg(unix)]
                     if let Some(live) = rt.live.as_mut() {
                         crate::manager::kill_guard(live);
@@ -224,29 +303,15 @@ fn tick(state: &Arc<AppState>, sys: &System) {
                     rt.live = None; // drop 触发 Job 回收
                     rt.adopted = None;
                     if rt.desired == Desired::Running {
-                        rt.state = State::Crashed;
-                        rt.last_error = Some(format!("进程意外退出 code={code}"));
-                        record_crash(rt, now, format!("进程意外退出 code={code}"), Some(code));
-                        // 把崩溃原因写进服务日志流/文件，否则进程自身没输出时右侧看不到任何线索
-                        if let (Some(emitter), Some(sink)) =
-                            (state.current_emitter(), rt.sink.clone())
-                        {
-                            crate::logs::system_message(
-                                &format!("[panel] 进程意外退出 code={code}"),
-                                id,
-                                &emitter,
-                                &sink,
-                            );
-                        }
-                        events.push(StateEvent {
+                        // 先登记，锁外做完归因再决定是"崩溃重试"还是"端口冲突，停下"
+                        pending_crashes.push(PendingCrash {
                             id: id.clone(),
-                            from: Some(prev),
-                            state: State::Crashed,
-                            pid: None,
-                            error: rt.last_error.clone(),
-                            exit_code: Some(code),
+                            code,
+                            prev,
+                            dead_pid,
+                            ran_for_ms,
+                            spec: rt.spec.clone(),
                         });
-                        maybe_schedule_restart(rt, now);
                     } else {
                         rt.state = State::Stopped;
                         events.push(StateEvent {
@@ -332,6 +397,17 @@ fn tick(state: &Arc<AppState>, sys: &System) {
 
     let ext_map: HashMap<String, ExtStatus> = external_results.into_iter().collect();
     let health_map: HashMap<String, Result<(), String>> = health_results.into_iter().collect();
+
+    // —— Phase B2：崩溃归因（锁外做文件 I/O 与端口查询）——
+    let crash_attrib: HashMap<String, Option<PortConflict>> = pending_crashes
+        .iter()
+        .map(|pc| {
+            (
+                pc.id.clone(),
+                attribute_port_conflict(state, &pc.id, &pc.spec, pc.dead_pid, pc.ran_for_ms),
+            )
+        })
+        .collect();
 
     // —— Phase C：回锁应用结果 + 排期重启（探测期间状态可能被用户改动，需重新校验）——
     {
@@ -432,6 +508,72 @@ fn tick(state: &Arc<AppState>, sys: &System) {
                 rt.state = State::Restarting;
             }
         }
+
+        // 崩溃归因结果落地：端口冲突是确定性失败，停下等用户处置，不进重试循环
+        for pc in &pending_crashes {
+            let Some(rt) = rts.get_mut(&pc.id) else {
+                continue;
+            };
+            // 归因期间用户可能已经停了这个服务：以当前期望态为准
+            if rt.desired != Desired::Running {
+                rt.state = State::Stopped;
+                events.push(StateEvent {
+                    id: pc.id.clone(),
+                    from: Some(pc.prev),
+                    state: State::Stopped,
+                    pid: None,
+                    error: None,
+                    exit_code: None,
+                });
+                continue;
+            }
+            match crash_attrib.get(&pc.id).and_then(|c| c.clone()) {
+                Some(conflict) => {
+                    let msg = format!(
+                        "端口 {} 已被 PID {}（{}）占用，服务未能启动",
+                        conflict.port, conflict.pid, conflict.process_name
+                    );
+                    rt.state = State::Stopped;
+                    rt.last_error = Some(msg.clone());
+                    rt.port_conflict = Some(conflict);
+                    // 不排自动重启：换个端口 / 等释放 / 结束占用者，由用户点卡片上的按钮
+                    rt.desired = Desired::Stopped;
+                    rt.next_attempt_at = 0;
+                    rt.fail_streak = 0;
+                    record_crash(rt, now, msg.clone(), Some(pc.code));
+                    if let (Some(emitter), Some(sink)) = (state.current_emitter(), rt.sink.clone()) {
+                        crate::logs::system_message(&format!("[panel] {msg}"), &pc.id, &emitter, &sink);
+                    }
+                    events.push(StateEvent {
+                        id: pc.id.clone(),
+                        from: Some(pc.prev),
+                        state: State::Stopped,
+                        pid: None,
+                        error: Some(msg),
+                        exit_code: Some(pc.code),
+                    });
+                }
+                None => {
+                    let reason = format!("进程意外退出 code={}", pc.code);
+                    rt.state = State::Crashed;
+                    rt.last_error = Some(reason.clone());
+                    record_crash(rt, now, reason.clone(), Some(pc.code));
+                    // 把崩溃原因写进服务日志流/文件，否则进程自身没输出时右侧看不到任何线索
+                    if let (Some(emitter), Some(sink)) = (state.current_emitter(), rt.sink.clone()) {
+                        crate::logs::system_message(&format!("[panel] {reason}"), &pc.id, &emitter, &sink);
+                    }
+                    events.push(StateEvent {
+                        id: pc.id.clone(),
+                        from: Some(pc.prev),
+                        state: State::Crashed,
+                        pid: None,
+                        error: Some(reason),
+                        exit_code: Some(pc.code),
+                    });
+                    maybe_schedule_restart(rt, now);
+                }
+            }
+        }
     }
 
     // 锁外广播状态事件
@@ -464,9 +606,20 @@ fn tick(state: &Arc<AppState>, sys: &System) {
             let now = now_ms();
             let mut rts = state.runtimes.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(rt) = rts.get_mut(&id) {
-                rt.state = State::Crashed;
-                rt.next_attempt_at = now + 3000;
-                rt.last_error = Some(e);
+                if rt.port_conflict.is_some() {
+                    // 端口冲突是确定性失败：再启一次还是撞同一个端口。
+                    // 停下等用户处置（卡片上有换端口/等释放/结束占用者三个按钮），
+                    // 别每 3 秒重试一次，把服务刷成噪音。
+                    rt.state = State::Stopped;
+                    rt.desired = Desired::Stopped;
+                    rt.next_attempt_at = 0;
+                    rt.fail_streak = 0;
+                    rt.last_error = Some(e);
+                } else {
+                    rt.state = State::Crashed;
+                    rt.next_attempt_at = now + 3000;
+                    rt.last_error = Some(e);
+                }
             }
         }
     }

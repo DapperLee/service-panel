@@ -91,6 +91,12 @@ pub struct Runtime {
     pub crash_count: u32,
     /// 最近一次崩溃痕迹（重启回 Running 后仍保留，手动启动才清）
     pub last_crash: Option<crate::types::CrashInfo>,
+    /// 当前端口冲突详情：端口被别人占着，导致这个服务起不来。
+    /// 非空时前端显示三种处置按钮（换端口 / 等释放 / 结束占用者）。
+    pub port_conflict: Option<crate::types::PortConflict>,
+    /// 一次性端口覆盖：用户在冲突卡片上点「换端口启动」时写入的端口。
+    /// 下次启动用它（覆盖配置里的端口），直到用户改配置为止。
+    pub port_override: Option<u16>,
 }
 
 impl Runtime {
@@ -120,6 +126,8 @@ impl Runtime {
             running_since: 0,
             crash_count: 0,
             last_crash: None,
+            port_conflict: None,
+            port_override: None,
         }
     }
 

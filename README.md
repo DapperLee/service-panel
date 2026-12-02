@@ -140,6 +140,7 @@ SQLite 库互相污染。端口/identifier 在 `src-tauri/tauri.test.conf.json` 
 - **崩溃可见性**：服务异常退出时崩溃原因直接写入它的日志流；自动重启回 Running 后卡片仍显示「⚠ 崩溃 N 次 · 原因 · 时间」徽章（手动启动才清零）；面板重启后选中服务也能从磁盘读回历史日志。
 - **一次性任务运行器**：把常用构建/命令（`npx tauri android build`、`cargo build`、跑测试等）存成任务、绑定目录一键跑，实时看输出、留运行历史；支持变体（debug/release）+ 运行时追加参数、**分组标签栏与「运行本组」（各按上次变体）**、**可配并发数（1=串行，调大即并行，持久化）**、按运行精确取消（含取消排队项）、依赖服务检查、**可选超时**、**失败系统通知**、**卡片上次结果徽章 + 历史按任务筛选/重跑 + 回看历史日志**、一键打开终端/资源管理器、目录书签。
 - **自动端口**：命令型服务可开「端口被占时自动换空闲端口」——启动前探测首选端口，被占就往上找，选定端口通过 `{port}` 占位符（命令/参数/健康检查目标）与端口环境变量注入，卡片显示实际端口。
+- **端口冲突看得见、也处置得了**：端口被占时**启动前就拦下来**（不再让进程起来撞墙、然后反复崩溃），卡片上直接摆出占用者的 PID / 进程名 / 命令行，并给三个一键处置：**换端口启动**、**等端口释放**、**结束占用者**（会弹确认框）。启动后才发现的冲突也会被归因成"端口冲突"而不是普通崩溃——这类确定性失败不再进重试循环，不会再攒出一串「崩溃 N 次」。
 
 ---
 
@@ -206,6 +207,8 @@ service-panel/
 
 **每个服务（spec）**：`driver`（command/windows_service/docker）、`command` + `args` + `cwd` + `env`、`encoding`（auto/utf-8/gbk）、`stopTimeoutSecs`（优雅停止超时）、`healthcheck`（kind + target + interval + 失败阈值）、`restartPolicy`（never/on_failure/always + 最大重试 + 退避基数）、`after`（依赖的服务 id）、`logPath`（尾随的外部日志文件）。
 
+**端口相关（spec）**：`port`（显式声明监听端口，0=自动推断，用于启动前预检）、`autoPort` + `defaultPort` + `portEnvKey`（自动换端口）、`portConflict`（端口被占时的策略：`fail` 报错停下 / `switch_port` 自动换端口 / `wait` 等端口释放）、`portWaitSecs`（wait 策略的等待上限）。端口推断顺序：显式 `port` → 本机健康检查 target → 命令行里的 `--port`/`-p`/`--server.port`。
+
 **全局**：开机自启（设置里开关）；前端 dev 端口固定 `5273`（`vite.config.ts` 与 `tauri.conf.json` 两处，改端口要同时改）；日志保留 7 天、单文件 20MB 滚动；事件表保留 7 天 / 上限 5000 行。
 
 ---
@@ -213,6 +216,10 @@ service-panel/
 ## 常见问题 FAQ
 
 - **端口 5173/5273 被占用**：本项目用 5273；仍冲突就同时改 `vite.config.ts` 的 `port` 和 `tauri.conf.json` 的 `devUrl`。
+- **服务起不来，提示端口被占**：卡片上会直接显示占用者的 PID / 进程名 / 命令行，三个按钮选一个——
+  **换端口启动**（要求命令里用了 `{port}` 占位符或服务读 `PORT` 环境变量）、**等端口释放**（多半是上一次的实例还没退干净）、**结束占用者**（会弹确认框，可能干掉别人的服务）。
+  注意：命令里把端口**写死**成 `--port 3000` 时，"自动换端口"对它无效（面板换了端口、服务还绑 3000），
+  表单里会当场黄字提示；把命令里的端口改成 `{port}`，或让服务读 `PORT` 环境变量，才是真的可换。
 - **`npm install` 卡住 / esbuild 报错**：用镜像源 `--registry=https://registry.npmmirror.com`；esbuild 被拦时 `npm install-scripts approve esbuild && npm rebuild esbuild`。
 - **Tauri 版本 mismatch**：`@tauri-apps/api`/`cli` 的 minor 必须和 Rust `tauri` crate 一致，别只升一边。
 - **管 Windows 服务报权限错误码 5**：需管理员。开发模式用**管理员终端**跑 `npm run tauri dev`（别点应用内"以管理员重启"，那是给打包版用的）；详见 `docs/PUBLISH.md` 与设置面板提示。

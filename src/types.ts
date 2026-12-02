@@ -3,6 +3,10 @@ export type DriverKind = "command" | "windows_service" | "docker";
 export type HealthKind = "none" | "tcp" | "http" | "command";
 export type RestartMode = "never" | "on_failure" | "always";
 export type Desired = "running" | "stopped";
+/** 端口被占用时的处置策略：默认报错；也可自动换端口或等端口释放 */
+export type PortConflictPolicy = "fail" | "switch_port" | "wait";
+/** 端口冲突的处置动作（卡片上的三个按钮） */
+export type PortConflictAction = "switch_port" | "wait_release" | "kill_listener";
 export type State =
   | "stopped"
   | "starting"
@@ -38,6 +42,14 @@ export interface RestartPolicy {
   backoffBaseSecs: number;
 }
 
+/** 端口占用详情：谁占着这个端口 */
+export interface PortConflict {
+  port: number;
+  pid: number;
+  processName: string;
+  commandLine: string;
+}
+
 export interface ServiceSpec {
   driver: DriverKind;
   command: string;
@@ -52,6 +64,12 @@ export interface ServiceSpec {
   autoPort: boolean;
   defaultPort: number;
   portEnvKey: string;
+  /** 显式声明本服务监听的端口（0=不声明，用于启动前端口预检） */
+  port: number;
+  /** 端口被占用时的处置策略 */
+  portConflict: PortConflictPolicy;
+  /** wait 策略下等待端口释放的最长秒数 */
+  portWaitSecs: number;
   healthcheck: HealthCheck;
   restartPolicy: RestartPolicy;
   after: string[];
@@ -81,6 +99,8 @@ export interface ServiceView {
   chosenPort: number | null;
   crashCount: number;
   lastCrash: CrashInfo | null;
+  /** 当前端口冲突详情（端口被占时非空），界面据此显示处置按钮 */
+  portConflict: PortConflict | null;
 }
 
 export interface ServiceInput {
@@ -220,6 +240,9 @@ export function defaultSpec(): ServiceSpec {
     autoPort: false,
     defaultPort: 0,
     portEnvKey: "PORT",
+    port: 0,
+    portConflict: "fail",
+    portWaitSecs: 30,
     healthcheck: {
       kind: "none",
       target: "",

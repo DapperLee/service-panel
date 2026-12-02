@@ -1,7 +1,7 @@
 use crate::drivers::{command, docker, winservice};
 use crate::logs;
 use crate::state::{AppState, LiveProc, Runtime, StateEvent};
-use crate::types::{Desired, DriverKind, ServiceSpec, State};
+use crate::types::{Desired, DriverKind, PortConflict, PortConflictPolicy, ServiceSpec, State};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,83 @@ fn set_state(state: &Arc<AppState>, id: &str, new: State, err: Option<String>) {
     });
 }
 
+/// 端口冲突的处置：换端口 / 等释放 / 结束占用者，然后重新启动服务。
+///
+/// 前端在卡片上给出三个按钮，用户点哪个就走哪条路。结束占用者是最危险的一条：
+/// 占着端口的可能是别人的服务，所以必须用户显式确认过才允许调到这里。
+pub fn resolve_port_conflict(
+    state: &Arc<AppState>,
+    id: &str,
+    action: crate::types::PortConflictAction,
+) -> Result<(), String> {
+    use crate::types::PortConflictAction;
+
+    let (conflict, spec) = {
+        let rts = state.runtimes.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = rts.get(id).ok_or("服务不存在")?;
+        let conflict = rt.port_conflict.clone().ok_or("该服务当前没有端口冲突")?;
+        (conflict, rt.spec_template.clone())
+    };
+
+    match action {
+        PortConflictAction::KillListener => {
+            let killed = crate::netdiag::kill_listener(conflict.port)?;
+            log_sys(
+                state,
+                id,
+                &format!(
+                    "[panel] 已结束占用端口 {} 的进程 {}（{}）",
+                    killed.port, killed.pid, killed.process_name
+                ),
+            );
+            // 进程刚死，端口可能还没释放干净
+            if !crate::netdiag::wait_port_free(conflict.port, 5000) {
+                return Err(format!(
+                    "进程 {} 已结束，但端口 {} 仍未释放，稍后再试",
+                    killed.pid, conflict.port
+                ));
+            }
+        }
+        PortConflictAction::WaitRelease => {
+            let secs = spec.port_wait_secs.clamp(1, 300);
+            if !crate::netdiag::wait_port_free(conflict.port, secs * 1000) {
+                return Err(format!("等待 {} 秒后端口 {} 仍未释放", secs, conflict.port));
+            }
+            log_sys(state, id, &format!("[panel] 端口 {} 已释放", conflict.port));
+        }
+        PortConflictAction::SwitchPort => {
+            if !spec_can_switch_port(&spec) {
+                return Err(
+                    "该命令把端口写死了（未使用 {port} 占位符），无法换端口启动；\
+                     请把命令里的端口改成 {port}，或让服务读 PORT 环境变量"
+                        .to_string(),
+                );
+            }
+            let chosen = crate::netdiag::find_free_port(conflict.port.saturating_add(1), 50)
+                .ok_or_else(|| {
+                    format!(
+                        "端口 {} 起连续 50 个端口都被占用，找不到空闲端口",
+                        conflict.port
+                    )
+                })?;
+            {
+                let mut rts = state.runtimes.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rt) = rts.get_mut(id) {
+                    rt.port_override = Some(chosen);
+                }
+            }
+            log_sys(
+                state,
+                id,
+                &format!("[panel] 端口 {} 被占用，改用端口 {}", conflict.port, chosen),
+            );
+        }
+    }
+
+    // 处置完再启动：启动失败会把新的错误写回卡片，处置本身不会留下"看起来在跑"的假象
+    start_user(state, id)
+}
+
 /// 保证服务在内存注册表中有对应 Runtime（应用启动、增删改后调用）。
 /// config_ok=false 表示 spec 解密/解析失败：把告警同时写进 last_error，让卡片上
 /// 看得见；用户重新保存出好配置后，这条陈旧告警会被自动清掉。
@@ -48,6 +125,8 @@ pub fn ensure_runtime(state: &Arc<AppState>, id: &str, spec: ServiceSpec, config
             if !running {
                 rt.spec = spec;
             }
+            // 配置变了，之前「换端口启动」挑的那个端口多半不再合适：清掉，回到配置里的端口
+            rt.port_override = None;
             rt.config_ok = config_ok;
             if config_ok {
                 if was_broken && stale_err {
@@ -149,7 +228,7 @@ fn try_lock_op(state: &Arc<AppState>, id: &str) -> Option<OpGuard> {
 
 pub fn start(state: &Arc<AppState>, id: &str) -> Result<(), String> {
     let _g = try_lock_op(state, id).ok_or("该服务正在执行其它操作，请稍候")?;
-    start_impl(state, id)
+    start_impl(state, id, false)
 }
 
 /// 用户手动启动：先清掉崩溃痕迹（视为已知晓），再启动。
@@ -162,7 +241,71 @@ pub fn start_user(state: &Arc<AppState>, id: &str) -> Result<(), String> {
             rt.last_crash = None;
         }
     }
-    start(state, id)
+    let _g = try_lock_op(state, id).ok_or("该服务正在执行其它操作，请稍候")?;
+    // 手动启动允许"等端口释放"：占用者多半是上一次没退干净的实例。
+    // 自动重启路径不允许等——那会把这个监督线程的整轮 tick 卡住。
+    start_impl(state, id, true)
+}
+
+/// 端口能不能被面板换掉。
+///
+/// 面板换端口只有两条路：替换命令里的 `{port}` 占位符，或往端口环境变量里注入。
+/// 如果命令把端口**写死**成 `--port 3000`，那"自动端口"就是个假象——面板以为
+/// 换了端口，服务其实还绑在 3000 上，照旧撞端口。这里必须如实判断，
+/// 否则用户只会看到"明明开了自动端口，怎么还是起不来"。
+pub fn spec_can_switch_port(spec: &ServiceSpec) -> bool {
+    let has_slot = spec.command.contains("{port}") || spec.args.iter().any(|a| a.contains("{port}"));
+    if has_slot {
+        return true;
+    }
+    // 命令里写死了端口 → 换了也没用
+    if crate::netdiag::port_of_command(&spec.command, &spec.args).is_some() {
+        return false;
+    }
+    // 端口只能来自环境变量（面板会注入）
+    !spec.port_env_key.trim().is_empty()
+}
+
+/// 端口预检：目标端口是不是被**别人**占着。
+/// 自己（或自己的子进程）在监听不算冲突——那正是这个服务本人在跑。
+fn detect_port_conflict(
+    state: &Arc<AppState>,
+    id: &str,
+    spec: &ServiceSpec,
+) -> Option<PortConflict> {
+    let port = crate::netdiag::target_port(spec)?;
+    let own_pid = state
+        .runtimes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+        .and_then(|r| r.observed_pid());
+    let info = crate::netdiag::who_listens(port)?;
+    if let Some(own) = own_pid {
+        if info.pid == own || crate::netdiag::is_descendant_of(own, info.pid) {
+            return None;
+        }
+    }
+    Some(info)
+}
+
+/// 启动前失败：记状态、记错误、记端口冲突，卡片上才能直接给出处置按钮。
+fn fail_before_start(
+    state: &Arc<AppState>,
+    id: &str,
+    msg: String,
+    conflict: Option<PortConflict>,
+) -> String {
+    {
+        let mut rts = state.runtimes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rt) = rts.get_mut(id) {
+            rt.state = State::Stopped;
+            rt.last_error = Some(msg.clone());
+            rt.port_conflict = conflict;
+        }
+    }
+    log_sys(state, id, &format!("[panel] 启动失败: {msg}"));
+    msg
 }
 
 pub fn stop(state: &Arc<AppState>, id: &str) -> Result<(), String> {
@@ -170,7 +313,7 @@ pub fn stop(state: &Arc<AppState>, id: &str) -> Result<(), String> {
     stop_impl(state, id)
 }
 
-fn start_impl(state: &Arc<AppState>, id: &str) -> Result<(), String> {
+fn start_impl(state: &Arc<AppState>, id: &str, allow_wait: bool) -> Result<(), String> {
     // 从模板读，保证每次启动都重新解析 {port}（不被上一次解析结果污染）
     let (mut spec, config_ok) = get_template_and_ok(state, id).ok_or("服务不存在")?;
 
@@ -187,8 +330,26 @@ fn start_impl(state: &Arc<AppState>, id: &str) -> Result<(), String> {
         command::validate(&spec)?;
     }
 
-    // 自动端口：默认端口空闲就用它，被占则往上找；解析出本次实际 spec
-    if spec.driver == DriverKind::Command && spec.auto_port && spec.default_port > 0 {
+    // 自动端口：默认端口空闲就用它，被占则往上找；解析出本次实际 spec。
+    // 但只有命令里真的有"端口槽位"（{port} 占位符 / 读端口环境变量）时换端口才有意义：
+    // 命令把端口写死成 --port 3000 时"自动端口"是假的，面板会以为自己换了端口，
+    // 服务其实还绑在 3000 上，照旧撞端口。这种情况下交给下面的冲突预检按策略处理。
+    let switchable = spec_can_switch_port(&spec);
+    // 用户在冲突卡片上点过「换端口启动」：本次就用这个端口（优先于自动端口）
+    let override_port = state
+        .runtimes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+        .and_then(|r| r.port_override);
+    if let Some(p) = override_port.filter(|_| spec.driver == DriverKind::Command) {
+        spec = resolve_spec_port(&spec, p);
+        let mut rts = state.runtimes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rt) = rts.get_mut(id) {
+            rt.spec = spec.clone();
+            rt.chosen_port = Some(p);
+        }
+    } else if spec.driver == DriverKind::Command && spec.auto_port && spec.default_port > 0 && switchable {
         let chosen = if crate::netdiag::is_port_free(spec.default_port) {
             spec.default_port
         } else {
@@ -213,9 +374,96 @@ fn start_impl(state: &Arc<AppState>, id: &str) -> Result<(), String> {
         .unwrap_or_else(|e| e.into_inner())
         .get_mut(id)
     {
-        // 非自动端口：用模板原样，清掉上次自动端口残留
+        // 非自动端口（或自动端口对这条命令无效）：用模板原样，清掉上次自动端口残留
         rt.spec = spec.clone();
         rt.chosen_port = None;
+    }
+
+    // —— 端口冲突预检 ——
+    // 被占就别 spawn：让进程起来撞墙再退出，用户只会看到一句"进程意外退出 code=1"，
+    // 既不知道撞了端口，也看不出该找谁。
+    if spec.driver == DriverKind::Command {
+        match detect_port_conflict(state, id, &spec) {
+            Some(conflict) => match spec.port_conflict {
+                PortConflictPolicy::Fail => {
+                    let msg = format!(
+                        "端口 {} 已被 PID {}（{}）占用，服务未启动",
+                        conflict.port, conflict.pid, conflict.process_name
+                    );
+                    return Err(fail_before_start(state, id, msg, Some(conflict)));
+                }
+                PortConflictPolicy::SwitchPort => {
+                    if !switchable {
+                        let msg = format!(
+                            "端口 {} 已被占用，但该命令把端口写死了（未使用 {{port}} 占位符），无法自动换端口",
+                            conflict.port
+                        );
+                        return Err(fail_before_start(state, id, msg, Some(conflict)));
+                    }
+                    let chosen = crate::netdiag::find_free_port(conflict.port.saturating_add(1), 50)
+                        .ok_or_else(|| {
+                            format!(
+                                "端口 {} 起连续 50 个端口都被占用，找不到空闲端口",
+                                conflict.port
+                            )
+                        })?;
+                    spec = resolve_spec_port(&spec, chosen);
+                    {
+                        let mut rts = state.runtimes.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(rt) = rts.get_mut(id) {
+                            rt.spec = spec.clone();
+                            rt.chosen_port = Some(chosen);
+                            rt.port_conflict = None;
+                        }
+                    }
+                    log_sys(
+                        state,
+                        id,
+                        &format!(
+                            "[panel] 端口 {} 已被占用，已改用端口 {} 启动",
+                            conflict.port, chosen
+                        ),
+                    );
+                }
+                PortConflictPolicy::Wait => {
+                    // 占用者多半是这个服务上一次的实例正在优雅退出，等它退干净更合适。
+                    // 自动重启路径不等：那会把监督线程的整轮 tick 卡住。
+                    if !allow_wait {
+                        let msg = format!(
+                            "端口 {} 已被 PID {}（{}）占用",
+                            conflict.port, conflict.pid, conflict.process_name
+                        );
+                        return Err(fail_before_start(state, id, msg, Some(conflict)));
+                    }
+                    let secs = spec.port_wait_secs.clamp(1, 300);
+                    if !crate::netdiag::wait_port_free(conflict.port, secs * 1000) {
+                        let msg = format!(
+                            "等待 {} 秒后端口 {} 仍被 PID {}（{}）占用",
+                            secs, conflict.port, conflict.pid, conflict.process_name
+                        );
+                        return Err(fail_before_start(state, id, msg, Some(conflict)));
+                    }
+                    {
+                        let mut rts = state.runtimes.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(rt) = rts.get_mut(id) {
+                            rt.port_conflict = None;
+                        }
+                    }
+                    log_sys(
+                        state,
+                        id,
+                        &format!("[panel] 端口 {} 已释放，继续启动", conflict.port),
+                    );
+                }
+            },
+            None => {
+                // 没有冲突：清掉上一轮残留的冲突记录，别让卡片上挂着过期横幅
+                let mut rts = state.runtimes.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rt) = rts.get_mut(id) {
+                    rt.port_conflict = None;
+                }
+            }
+        }
     }
 
     set_desired(state, id, Desired::Running);
@@ -511,7 +759,8 @@ pub fn restart(state: &Arc<AppState>, id: &str) -> Result<(), String> {
     if was_running {
         stop_impl(state, id)?;
     }
-    start_impl(state, id)
+    // 手动重启同样允许"等端口释放"：刚停掉的服务，端口可能还在 TIME_WAIT/收尾
+    start_impl(state, id, true)
 }
 
 /// 保证服务在内存注册表中有对应 Runtime（应用启动、增删改后调用）
@@ -684,5 +933,46 @@ mod tests {
             "日志里没有强杀结论：{text}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// 端口可换性的判定是纯逻辑，跨平台都要成立（不依赖 Windows API）
+#[cfg(test)]
+mod port_tests {
+    use super::spec_can_switch_port;
+    use crate::types::ServiceSpec;
+
+    fn spec(command: &str, args: &[&str]) -> ServiceSpec {
+        ServiceSpec {
+            command: command.to_string(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            ..ServiceSpec::default()
+        }
+    }
+
+    /// 命令把端口写死成 --port 3000 时，"自动换端口"是假的：面板换了端口，
+    /// 服务还是绑 3000，照旧撞端口。这种必须判定为"换不了"。
+    #[test]
+    fn hardcoded_port_cannot_be_switched() {
+        assert!(!spec_can_switch_port(&spec("vite", &["--port", "3000"])));
+    }
+
+    #[test]
+    fn placeholder_port_can_be_switched() {
+        assert!(spec_can_switch_port(&spec("vite", &["--port", "{port}"])));
+    }
+
+    /// 命令没写端口 → 端口来自 PORT 环境变量 → 面板能换
+    #[test]
+    fn env_port_can_be_switched() {
+        assert!(spec_can_switch_port(&spec("node", &["server.js"])));
+    }
+
+    /// 端口环境变量被清空、命令里又没有端口槽位 → 无从下手
+    #[test]
+    fn no_port_slot_and_no_env_key_cannot_be_switched() {
+        let mut s = spec("node", &["server.js"]);
+        s.port_env_key = "  ".to_string();
+        assert!(!spec_can_switch_port(&s));
     }
 }

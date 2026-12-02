@@ -38,10 +38,25 @@ pub fn list_services(state: tauri::State<'_, Arc<AppState>>) -> Result<Vec<Servi
                 chosen_port: rt.and_then(|r| r.chosen_port),
                 crash_count: rt.map(|r| r.crash_count).unwrap_or(0),
                 last_crash: rt.and_then(|r| r.last_crash.clone()),
+                port_conflict: rt.and_then(|r| r.port_conflict.clone()),
             }
         })
         .collect();
     Ok(views)
+}
+
+/// 端口冲突处置：换端口启动 / 等端口释放 / 结束占用端口的进程。
+/// 前端在服务卡片上给出三个按钮，用户点哪个就走哪条路。
+#[tauri::command]
+pub async fn resolve_port_conflict(
+    state: tauri::State<'_, Arc<AppState>>,
+    id: String,
+    action: crate::types::PortConflictAction,
+) -> Result<(), String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || manager::resolve_port_conflict(&st, &id, action))
+        .await
+        .map_err(|e| format!("任务调度失败: {e}"))?
 }
 
 #[tauri::command]

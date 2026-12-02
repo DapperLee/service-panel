@@ -2,7 +2,7 @@ use crate::types::LogLine;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -118,6 +118,47 @@ impl LogSink {
             self.written += payload.len() as u64;
         }
     }
+}
+
+/// 读最新日志文件的末尾若干字节（崩溃归因用）。
+///
+/// 只看最后几行就够判断"是不是端口冲突"，没必要把整个日志读进内存——
+/// 日志可能有几十 MB，而崩溃检测每 2 秒就会跑一次。
+pub fn tail_text(dir: &Path, max_bytes: usize) -> String {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return String::new();
+    };
+    let mut files: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .map(|n| n.contains(".log"))
+                .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+    let Some(last) = files.last() else {
+        return String::new();
+    };
+    let Ok(mut f) = std::fs::File::open(last) else {
+        return String::new();
+    };
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return String::new();
+    };
+    // 只读末尾这几 KB：日志可能有几十 MB，整个读进来会拖垮崩溃检测
+    let start = len.saturating_sub(max_bytes as u64);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = vec![0u8; (len - start) as usize];
+    if f.read_exact(&mut buf).is_err() {
+        return String::new();
+    }
+    // 切面可能落在 UTF-8 字符中间，用 lossy 兜住（丢半个字符不影响关键词匹配）
+    String::from_utf8_lossy(&buf).to_string()
 }
 
 /// 删除 keep_days 之前修改过的日志文件（含 .log 与 .log.N），控制磁盘占用。

@@ -307,6 +307,7 @@ pub fn run() {
             commands::export_config,
             commands::import_config,
             commands::port_audit,
+            commands::resolve_port_conflict,
             commands::list_tasks,
             commands::add_task,
             commands::update_task,

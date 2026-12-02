@@ -3,7 +3,12 @@
 import type { Bookmark, PortAudit, ServiceView, TaskRun, TaskView } from "../types";
 import { defaultSpec } from "../types";
 
-type Patch = Partial<Pick<ServiceView, "state" | "desired" | "pid" | "cpu" | "memMb" | "lastError">>;
+type Patch = Partial<
+  Pick<
+    ServiceView,
+    "state" | "desired" | "pid" | "cpu" | "memMb" | "lastError" | "portConflict" | "chosenPort"
+  >
+>;
 
 function svc(
   id: string,
@@ -28,6 +33,7 @@ function svc(
     chosenPort: null,
     crashCount: 0,
     lastCrash: null,
+    portConflict: null,
     ...over,
   };
 }
@@ -66,6 +72,18 @@ function ensure() {
     }),
     svc("s5", "报表（配置损坏）", "command", { sortOrder: 5, configOk: false, lastError: "配置解析失败（DPAPI 不可用或数据损坏），请重新编辑保存；启动与导出已临时禁止" }),
     svc("s6", "静态站", "command", { sortOrder: 6 }),
+    svc("s7", "quant 后端（端口被占）", "command", {
+      state: "stopped",
+      desired: "stopped",
+      sortOrder: 7,
+      lastError: "端口 8000 已被 PID 99999（node.exe）占用，服务未能启动",
+      portConflict: {
+        port: 8000,
+        pid: 99999,
+        processName: "node.exe",
+        commandLine: "node D:\\code\\develop\\gx\\quant\\server.js",
+      },
+    }),
   ];
   groups = [
     { id: "g1", name: "后端" },
@@ -127,7 +145,7 @@ export const devApi = {
   add: async (input: any) => {
     ensure();
     const id = `s${Math.random().toString(36).slice(2, 8)}`;
-    list.push({ ...input, id, state: "stopped", desired: "stopped", pid: null, cpu: null, memMb: null, lastError: null, configOk: true, chosenPort: null, crashCount: 0, lastCrash: null });
+    list.push({ ...input, id, state: "stopped", desired: "stopped", pid: null, cpu: null, memMb: null, lastError: null, configOk: true, chosenPort: null, crashCount: 0, lastCrash: null, portConflict: null });
     return id;
   },
   update: async (input: any) => {
@@ -202,6 +220,19 @@ export const devApi = {
   exportConfig: async () => (ensure(), list.length),
   importConfig: async () => (ensure(), { servicesAdded: 0, servicesSkipped: list.length, groupsAdded: 0, stopped: 0 }),
   portAudit: async () => audit,
+  // —— 端口冲突处置（浏览器预览桩）——
+  resolvePortConflict: async (id: string, action: string) => {
+    ensure();
+    await tick();
+    const s = find(id);
+    if (!s) return;
+    if (action === "switch_port") {
+      setState(id, { portConflict: null, chosenPort: (s.portConflict?.port ?? 8000) + 1, lastError: null });
+    } else {
+      setState(id, { portConflict: null, lastError: null });
+    }
+    await devApi.start(id);
+  },
   // —— 任务（浏览器预览桩）——
   listTasks: async () => (ensure(), tasks),
   addTask: async (input: any) => {
