@@ -62,6 +62,18 @@ jobs:
       - name: Build installers
         run: npm run tauri build
 
+      # macOS：Tauri 只产出 .app 目录，.app.tar.gz 得自己打。
+      # 以前用 tauri-action 时它会代劳这一步，换成 npm run tauri build 就归我们了。
+      - name: Package macOS app bundle
+        if: matrix.platform == 'macos-latest'
+        run: |
+          APP=$(find src-tauri/target/release/bundle/darwin -maxdepth 1 -name "*.app" -type d | head -1)
+          if [ -z "$APP" ]; then
+            echo "::error::没找到 .app 目录"; exit 1
+          fi
+          tar -czf "${APP%.app}.app.tar.gz" -C "$(dirname "$APP")" "$(basename "$APP")"
+          ls -la "$(dirname "$APP")"
+
       - name: Upload installers
         uses: actions/upload-artifact@v4
         with:
@@ -106,7 +118,15 @@ jobs:
           fi
           printf '将上传 %d 个文件:\n' "${#files[@]}"
           printf '  %s\n' "${files[@]}"
-          gh release create "$TAG" "${files[@]}" \
-            --title "Service Panel $TAG" \
-            --notes "安装包见下方 Assets：Windows (.msi/.exe)、macOS (.dmg/.app)、Linux (.deb/.AppImage/.rpm)。更新内容见提交记录。" \
-            --verify-tag
+          NOTES="安装包见下方 Assets：Windows (.msi/.exe)、macOS (.dmg/.app)、Linux (.deb/.AppImage/.rpm)。更新内容见提交记录。"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # 幂等：Release 已存在（比如重跑工作流）就覆盖附件，而不是直接失败
+            echo "Release $TAG 已存在，覆盖附件"
+            gh release upload "$TAG" "${files[@]}" --clobber
+            gh release edit "$TAG" --title "Service Panel $TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" "${files[@]}" \
+              --title "Service Panel $TAG" \
+              --notes "$NOTES" \
+              --verify-tag
+          fi
