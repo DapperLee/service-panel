@@ -1,6 +1,6 @@
 name: Release
 
-# 推送 v* tag 时自动构建三平台安装包并生成 Release 草稿
+# 推送 v* tag 时自动构建三平台安装包并发布 Release
 on:
   push:
     tags:
@@ -11,7 +11,8 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  # ———— 第一步：三个平台并行构建，各自只上传产物，不碰 Release ————
+  build:
     strategy:
       # 一个平台失败不取消其它平台的构建
       fail-fast: false
@@ -55,13 +56,49 @@ jobs:
         run: cargo test --lib
         working-directory: src-tauri
 
-      - name: Build & Release (Tauri)
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # 只构建。这里刻意不用 tauri-action：它会顺手去建 Release，
+      # 三个平台并行就变成"一个建、两个撞 422"，草稿模式下很容易出现
+      # "步骤显示成功、Release 却不存在"的怪事（v0.3.0 就这么丢过一次）。
+      - name: Build installers
+        run: npm run tauri build
+
+      - name: Upload installers
+        uses: actions/upload-artifact@v4
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: 'Service Panel ${{ github.ref_name }}'
-          releaseBody: '安装包见下方 Assets：Windows (.msi/.exe)、macOS (.dmg/.app)、Linux (.deb/.AppImage)。更新内容见提交记录。'
-          releaseDraft: true
-          prerelease: false
+          name: bundle-${{ matrix.platform }}
+          path: src-tauri/target/release/bundle
+          if-no-files-found: error
+
+  # ———— 第二步：单独一个 job 统一发布 ————
+  # 发布只有这一个地方在做，没有并发竞态：三个平台的产物先各自上传成 artifact，
+  # 这里一次下载、一次建 Release、一次挂完所有附件。
+  # 默认直接发布（不再留草稿）：草稿要自己去 Releases 页最顶上找、
+  # 还得点 Publish，CI 跑完反而容易卡在这一步。
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download installers
+        uses: actions/download-artifact@v4
+        with:
+          path: bundles
+          merge-multiple: true
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          mapfile -t files < <(find bundles -type f ! -name "*.sig")
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::没有构建出任何安装包"
+            exit 1
+          fi
+          printf '将上传 %d 个文件:\n' "${#files[@]}"
+          printf '  %s\n' "${files[@]}"
+          gh release create "$TAG" "${files[@]}" \
+            --title "Service Panel $TAG" \
+            --notes "安装包见下方 Assets：Windows (.msi/.exe)、macOS (.dmg/.app)、Linux (.deb/.AppImage/.rpm)。更新内容见提交记录。" \
+            --verify-tag
